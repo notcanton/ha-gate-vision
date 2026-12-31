@@ -1,0 +1,44 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "This camera is already configured"
+    },
+    "error": {
+      "invalid_url": "Enter a valid URL, including http:// or https://"
+    },
+    "step": {
+      "user": {
+        "data": {
+          "button_entity": "Button",
+          "camera_entity": "Camera",
+          "tracker_url": "Tracker URL"
+        },
+        "data_description": {
+          "button_entity": "The button that opens and closes the garage door.",
+          "camera_entity": "The camera that can see the marker on the garage door.",
+          "tracker_url": "The address camera images are sent to in order to locate the marker."
+        }
+      }
+    }
+  },
+  "options": {
+    "abort": {
+      "not_loaded": "The integration is not running. Check that the camera and tracker are available, then try again."
+    },
+    "error": {
+      "cannot_connect": "Could not get a position from the camera or tracker. Check that both are available.",
+      "marker_not_found": "The marker was not found in the camera image. Check that it is visible."
+    },
+    "step": {
+      "calibrate": {
+        "description": "Fully close the garage door, then submit to store its current position as the closed position.",
+        "title": "Calibrate"
+      },
+      "init": {
+        "menu_options": {
+          "calibrate": "Calibrate"
+        }
+      }
+    }
+  }
+}

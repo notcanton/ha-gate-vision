@@ -1,23 +1,23 @@
+"""Constants for the Garage Door Vision integration."""
+
+from datetime import timedelta
 from enum import Enum
 
 DOMAIN = "garage_door_vision"
 
+CONF_BUTTON = "button_entity"
 CONF_CAMERA = "camera_entity"
-CONF_SCAN_INTERVAL = "scan_interval"
-CONF_BUTTON = "button_entity"
+CONF_TRACKER_URL = "tracker_url"
 
-DEFAULT_SCAN_INTERVAL = 5  # seconds
-
-ATTR_STATE_CONFIDENCE = "confidence"
-CONF_BUTTON = "button_entity"
+SCAN_INTERVAL = timedelta(seconds=1)
 
 STORAGE_VERSION = 1
 STORAGE_KEY = "garage_door_vision_calibration"
 
-CONF_TRACKER_URL = "tracker_url"
-
 
 class PlannerState(Enum):
+    """State of the garage door as tracked by the planner."""
+
     OPEN = 1
     CLOSE = 2
     OPENING = 3

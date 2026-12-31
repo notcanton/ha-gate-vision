@@ -1,34 +1,31 @@
+"""The Garage Door Vision integration."""
+
 from __future__ import annotations
 
-from datetime import timedelta
-
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
-from .const import DOMAIN
-from .coordinator import GarageDoorVisionCoordinator
+from .coordinator import GarageDoorVisionConfigEntry, GarageDoorVisionCoordinator
+
+PLATFORMS: list[Platform] = [Platform.COVER]
 
 
-async def async_setup_entry(hass: HomeAssistant, entry):
-    coordinator = GarageDoorVisionCoordinator(
-        hass,
-        entry,
-        update_interval=timedelta(seconds=1),
-    )
+async def async_setup_entry(
+    hass: HomeAssistant, entry: GarageDoorVisionConfigEntry
+) -> bool:
+    """Set up Garage Door Vision from a config entry."""
+    coordinator = GarageDoorVisionCoordinator(hass, entry)
+    await coordinator.async_config_entry_first_refresh()
 
-    await coordinator.async_load_calibration()
-    await coordinator.async_refresh()
+    entry.runtime_data = coordinator
 
-    hass.data.setdefault(DOMAIN, {})
-    hass.data[DOMAIN][entry.entry_id] = coordinator
-
-    await hass.config_entries.async_forward_entry_setups(
-        entry,
-        ["cover"],
-    )
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     return True
 
 
-async def async_unload_entry(hass, entry):
-    hass.data[DOMAIN].pop(entry.entry_id)
-    return True
+async def async_unload_entry(
+    hass: HomeAssistant, entry: GarageDoorVisionConfigEntry
+) -> bool:
+    """Unload a config entry."""
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
