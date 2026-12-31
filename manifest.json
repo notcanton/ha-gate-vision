@@ -1,15 +1,13 @@
 {
   "domain": "garage_door_vision",
   "name": "Garage Door Vision",
-  "version": "1.0.0",
-  "codeowners": [
-    "@yourname"
-  ],
+  "codeowners": ["@notcanton"],
   "config_flow": true,
-  "dependencies": [
-    "camera"
-  ],
-  "documentation": "https://www.home-assistant.io/integrations/garage_door_vision",
+  "dependencies": ["camera"],
+  "documentation": "https://github.com/notcanton/ha-gate-vision",
+  "integration_type": "device",
   "iot_class": "local_polling",
-  "requirements": []
+  "issue_tracker": "https://github.com/notcanton/ha-gate-vision/issues",
+  "requirements": ["numpy>=1.26.0"],
+  "version": "1.0.0"
 }

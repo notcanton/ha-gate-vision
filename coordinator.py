@@ -1,22 +1,25 @@
+"""Coordinator for the Garage Door Vision integration."""
+
 from __future__ import annotations
 
-import asyncio
-from datetime import datetime
 import logging
+import time
+from typing import Any
 
+import aiohttp
 import numpy as np
 
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import httpx_client
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .camera_reader import get_camera_frame
 from .const import (
     CONF_CAMERA,
     CONF_TRACKER_URL,
+    SCAN_INTERVAL,
     STORAGE_KEY,
     STORAGE_VERSION,
     PlannerState,
@@ -24,215 +27,173 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+MARKER_ID = 1
+TRACKER_TIMEOUT = aiohttp.ClientTimeout(total=10)
+
+type GarageDoorVisionConfigEntry = ConfigEntry[GarageDoorVisionCoordinator]
+
 
 class GarageDoorPlanner:
+    """Derive the door state from button presses and marker positions."""
+
     THRESHOLD = 0.01
     TIMEOUT = 30
     MIN_TIME = 2
 
-    def __init__(self):
+    def __init__(self) -> None:
+        """Initialize an uncalibrated planner."""
         self.state = PlannerState.UNKNOWN
-        self.inited = False
-        self.close_pos = None
-        self.button_press_time = None
+        self.close_pos: np.ndarray | None = None
+        self.button_press_time = 0.0
 
-    def setup(self, pos):
-        self.inited = True
+    def setup(self, pos: np.ndarray, state: PlannerState) -> None:
+        """Set the closed position, and the state the door is in now."""
         self.close_pos = pos
-        self.state = PlannerState.CLOSE
+        self.state = state
 
-    def open_cover(self):
-        self.handle_button_pressed()
-        self.state = PlannerState.OPENING
+    def open_cover(self) -> None:
+        """Handle the button being pressed to open the door."""
+        self._handle_button_pressed(PlannerState.OPENING)
 
-    def close_cover(self):
-        self.handle_button_pressed()
-        self.state = PlannerState.CLOSING
+    def close_cover(self) -> None:
+        """Handle the button being pressed to close the door."""
+        self._handle_button_pressed(PlannerState.CLOSING)
 
-    def handle_button_pressed(self):
-        self.button_press_time = datetime.now()
+    def _handle_button_pressed(self, state: PlannerState) -> None:
+        # Without calibration there is no way to tell when the door is done moving
+        if self.close_pos is None:
+            return
+        self.button_press_time = time.monotonic()
+        self.state = state
 
-    def _timed_out(self) -> bool:
-        # Timeout logic. If it takes too long, just assume it completed
-        if self.button_press_time is None:
-            _LOGGER.warning("Garage is opening/closing without someone triggering it")
-        else:
-            elapsed_sec = abs(datetime.now() - self.button_press_time).total_seconds()
-            if elapsed_sec > self.TIMEOUT:
-                _LOGGER.info("Force garage state due to timeout")
-                self.button_press_time = None
-                return True
-        return False
-
-    def _passed_min_time(self) -> bool:
-        if self.button_press_time is None:
-            _LOGGER.warning("Garage is opening/closing without someone triggering it")
-        else:
-            elapsed_sec = abs(datetime.now() - self.button_press_time).total_seconds()
-            if elapsed_sec > self.MIN_TIME:
-                return True
-        return False
-
-    def run(self, pos):
-        if not self.inited:
+    def run(self, pos: np.ndarray | None) -> None:
+        """Update the state from a marker position, or None if it was not seen."""
+        if self.close_pos is None:
             return
 
-        dist = None
-
+        # Where the door is according to the camera. None if the marker was not
+        # seen: either the door is moving, or the detection failed.
+        seen: PlannerState | None = None
         if pos is not None:
-            dist = np.linalg.norm(pos - self.close_pos)
-            _LOGGER.info(f"Dist from close: {dist}")
+            dist = float(np.linalg.norm(pos - self.close_pos))
+            _LOGGER.debug("Distance from closed position: %s", dist)
+            seen = PlannerState.CLOSE if dist < self.THRESHOLD else PlannerState.OPEN
 
         match self.state:
-            case PlannerState.UNKNOWN:
-                # Only way we can get here is if we're not inited
-                pass
-            case PlannerState.OPEN:
-                if dist is None:
-                    # 1. The gate is moving due to remote
-                    # 2. Bad detection
-                    # Do nothing
-                    pass
-                if dist is not None:
-                    if dist < self.THRESHOLD:
-                        # 1. Finished closing, so say its closed
-                        self.state = PlannerState.CLOSE
-            case PlannerState.CLOSE:
-                if dist is None:
-                    # 1. The gate is moving due to remote
-                    # 2. Bad detection
-                    # Do nothing
-                    pass
-                if dist is not None:
-                    if dist > self.THRESHOLD:
-                        # 1. Finished opening, so say its open
-                        # 2. TODO: in the process of opening, no way of knowing rn
-                        self.state = PlannerState.OPEN
             case PlannerState.OPENING:
-                if dist is None:
-                    # 1. The gate is moving due to remote
-                    # 2. Bad detection
-                    force_state = self._timed_out()
-                    if force_state:
-                        self.state = PlannerState.OPEN
-
-                if dist is not None:
-                    if dist > self.THRESHOLD and self._passed_min_time:
-                        # 1. Finished opening, so say its open
-                        self.state = PlannerState.OPEN
-
+                self._run_moving(seen, PlannerState.OPEN)
             case PlannerState.CLOSING:
-                if dist is None:
-                    # 1. The gate is moving due to remote
-                    # 2. Bad detection
-                    # Do nothing
-                    force_state = self._timed_out()
-                    if force_state:
-                        # TODO: Assuming its closed seems sus
-                        self.state = PlannerState.CLOSE
-                if dist is not None:
-                    if dist < self.THRESHOLD and self._passed_min_time:
-                        # 1. Finished closing, so say its closed
-                        self.state = PlannerState.CLOSE
+                self._run_moving(seen, PlannerState.CLOSE)
+            case _:
+                # TODO: a door moved by the remote reads as open while it is still
+                # moving, there is no way of knowing right now
+                if seen is not None:
+                    self.state = seen
+
+    def _run_moving(self, seen: PlannerState | None, target: PlannerState) -> None:
+        elapsed = time.monotonic() - self.button_press_time
+        if seen is target and elapsed > self.MIN_TIME:
+            self.state = target
+        elif elapsed > self.TIMEOUT:
+            # Took too long. Trust the camera, or assume the move completed if the
+            # marker is not visible.
+            self.state = seen or target
+            _LOGGER.debug("Forced state to %s due to timeout", self.state)
 
 
-class GarageDoorVisionCoordinator(DataUpdateCoordinator):
-    def __init__(self, hass: HomeAssistant, entry, update_interval):
+class GarageDoorVisionCoordinator(DataUpdateCoordinator[None]):
+    """Poll the camera and track the position of the door."""
+
+    config_entry: GarageDoorVisionConfigEntry
+
+    def __init__(self, hass: HomeAssistant, entry: GarageDoorVisionConfigEntry) -> None:
+        """Initialize the coordinator."""
         super().__init__(
-            hass=hass,
-            logger=_LOGGER,
+            hass,
+            _LOGGER,
+            config_entry=entry,
             name="Garage Door Vision",
-            update_interval=update_interval,
+            update_interval=SCAN_INTERVAL,
         )
 
-        self.store = Store(
-            hass, STORAGE_VERSION, f"{STORAGE_KEY}_{entry.data[CONF_CAMERA]}"
-        )
-
-        self.camera_entity = entry.data[CONF_CAMERA]
-        self.tracker_url = entry.data[CONF_TRACKER_URL]
+        self.camera_entity: str = entry.data[CONF_CAMERA]
+        self.tracker_url: str = entry.data[CONF_TRACKER_URL]
         self.garage_planner = GarageDoorPlanner()
-        self.id = 1
-        self.httpx_client = httpx_client.get_async_client(hass)
-
-    async def get_garage_position(self, frame: bytes | None) -> np.ndarray | None:
-        if frame is None:
-            return None
-
-        files = {"file": frame}
-        resp = await self.httpx_client.post(self.tracker_url, files=files)
-        resp.raise_for_status()
-
-        pos_data = resp.json()
-        ids = pos_data["ids"]
-
-        if ids is not None:
-            for id, corner in zip(ids[0], pos_data["corners"], strict=True):
-                if id == self.id:
-                    return corner[0]
-        return None
-
-    async def _wait_for_camera_ready(self):
-        state = self.hass.states.get(self.camera_entity)
-        if state and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-            return
-
-        ready = asyncio.Event()
-
-        @callback
-        def _state_change(event):
-            if event.data["new_state"].state not in (
-                STATE_UNAVAILABLE,
-                STATE_UNKNOWN,
-            ):
-                ready.set()
-
-        remove = async_track_state_change_event(
-            self.hass,
-            [self.camera_entity],
-            _state_change,
+        self._session = async_get_clientsession(hass)
+        self._store: Store[dict[str, Any]] = Store(
+            hass, STORAGE_VERSION, f"{STORAGE_KEY}_{self.camera_entity}"
         )
+
+    async def _async_setup(self) -> None:
+        """Load the calibration from storage."""
+        if calibration_data := await self._store.async_load():
+            _LOGGER.debug("Loaded calibration from storage")
+            # The door may have moved since, so wait for the camera to see it
+            self.garage_planner.setup(
+                np.array(calibration_data["close_position"]), PlannerState.UNKNOWN
+            )
+        else:
+            _LOGGER.debug("No existing calibration found")
+
+    async def _async_get_garage_position(self) -> np.ndarray | None:
+        """Return the corners of the marker, or None if it is not visible.
+
+        Raises UpdateFailed if the camera or the tracker is not working.
+        """
+        try:
+            frame = await get_camera_frame(self.hass, self.camera_entity)
+        except Exception as err:  # noqa: BLE001 - depends on the camera integration
+            raise UpdateFailed(f"Error getting camera image: {err}") from err
+
+        form = aiohttp.FormData()
+        form.add_field(
+            "file", frame, filename="upload", content_type="application/octet-stream"
+        )
+        try:
+            async with self._session.post(
+                self.tracker_url,
+                data=form,
+                timeout=TRACKER_TIMEOUT,
+                raise_for_status=True,
+            ) as resp:
+                pos_data = await resp.json(content_type=None)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+            raise UpdateFailed(f"Error communicating with tracker: {err!r}") from err
 
         try:
-            await asyncio.wait_for(ready.wait(), timeout=30)
-        finally:
-            remove()
+            if pos_data["ids"] is None:
+                return None
+            # OpenCV returns the ids as a nested array, one row per marker
+            ids = np.ravel(pos_data["ids"])
+            for marker_id, corner in zip(ids, pos_data["corners"], strict=True):
+                if marker_id == MARKER_ID:
+                    return np.array(corner[0], dtype=float)
+        except (IndexError, KeyError, TypeError, ValueError) as err:
+            raise UpdateFailed(f"Unexpected response from tracker: {err!r}") from err
+        return None
 
-    async def _async_update_data(self):
-        _LOGGER.info("HELLO WORLD")
-
-        await self._wait_for_camera_ready()
-        _LOGGER.info(f"camera:{self.camera_entity}")
-        frame = await get_camera_frame(self.hass, self.camera_entity)
-        pos = await self.get_garage_position(frame)
+    async def _async_update_data(self) -> None:
+        """Update the door state from the camera."""
+        try:
+            pos = await self._async_get_garage_position()
+        except UpdateFailed:
+            # Keep the open/close timeout running
+            self.garage_planner.run(None)
+            raise
         self.garage_planner.run(pos)
 
-        if pos is not None:
-            _LOGGER.info(f"Garage position: {pos}")
+    async def async_calibrate(self) -> bool:
+        """Store the current position as closed, return False if it is not visible.
 
-    async def async_calibrate(self):
-        _LOGGER.info("Calibrating")
-        await self._wait_for_camera_ready()
-        _LOGGER.info(f"camera:{self.camera_entity}")
-        frame = await get_camera_frame(self.hass, self.camera_entity)
-        pos = await self.get_garage_position(frame)
-
+        Raises UpdateFailed if the camera or the tracker is not working.
+        """
+        pos = await self._async_get_garage_position()
         if pos is None:
-            _LOGGER.error("Calibration failed: no frame")
+            _LOGGER.debug("Calibration failed: marker not found")
             return False
 
-        calibration_data = {"close_position": pos}
-        await self.store.async_save(calibration_data)
-
-        self.garage_planner.setup(np.array(calibration_data["close_position"]))
-        _LOGGER.info(f"Garage position: {pos}")
-
+        await self._store.async_save({"close_position": pos.tolist()})
+        self.garage_planner.setup(pos, PlannerState.CLOSE)
+        self.async_update_listeners()
+        _LOGGER.debug("Calibrated closed position: %s", pos)
         return True
-
-    async def async_load_calibration(self):
-        calibration_data = await self.store.async_load()
-        if calibration_data:
-            _LOGGER.info("Loaded calibration from storage")
-            self.garage_planner.setup(np.array(calibration_data["close_position"]))
-        else:
-            _LOGGER.info("No existing calibration found")
